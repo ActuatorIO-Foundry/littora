@@ -13,7 +13,7 @@ const {GoogleLoginModule, secureLoginResponses, provider} = require('../../dist/
 const {loginSettings, SessionIssuer} = require('../../dist/member-login/login-settings');
 const {googleFixture} = require('../helpers/google-provider.cjs');
 
-test('member sessions: two principals, private database permissions and real HTTP revocation', {timeout:30000}, async t => {
+test('member sessions: two principals, private database permissions and real HTTP revocation', {timeout:90000}, async t => {
   const target = new URL(process.env.TEST_DATABASE_URL);
   assert.equal(target.pathname, '/littora_ci_test');
   const admin = new Pool({connectionString:target.href, max:1});
@@ -46,7 +46,8 @@ test('member sessions: two principals, private database permissions and real HTT
   await owner.query(ddl);
   roles.push('littora_members_owner','littora_session_reader','littora_session_issuer');
   await owner.query(readFileSync(resolve(__dirname,'../../../../infra/members/0002_privacy.sql'),'utf8'));
-  roles.push('littora_member_privacy');
+  await owner.query(readFileSync(resolve(__dirname,'../../../../infra/members/0003_factors.sql'),'utf8'));
+  roles.push('littora_member_privacy','littora_factor_notifier');
   async function login(prefix, grant) {
     const name = prefix + suffix, password = randomBytes(32).toString('hex');
     await admin.query(`create role ${name} login password '${password}'`);
@@ -60,6 +61,7 @@ test('member sessions: two principals, private database permissions and real HTT
   const reader = await login('read_', 'littora_session_reader');
   const issuer = await login('issue_', 'littora_session_issuer');
   const privacy = await login('privacy_', 'littora_member_privacy');
+  const notifier = await login('notify_', 'littora_factor_notifier');
   const catalogue = await login('catalogue_', null);
   await assert.rejects(catalogue.pool.query('select 1'), {code:'42501'});
   await assert.rejects(reader.pool.query('select * from members.account'), {code:'42501'});
@@ -140,6 +142,33 @@ test('member sessions: two principals, private database permissions and real HTT
   await owner.query("delete from members.account where subject='multi-device'");
   for (const device of devices) assert.equal((await get(device)).status,401);
 
+  await t.test('a factor change belongs to a recent session and only one concurrent recovery succeeds', async () => {
+    const cookie=await startMember('factor-race'), stranger=await startMember('factor-other');
+    const digest=c=>createHash('sha256').update(c.slice(memberCookie.length+1)).digest();
+    const view=async()=>(await issuer.pool.query('select * from members.login_factor($1,$2)',[idp,'factor-race'])).rows[0];
+    const initial=await view(), recovery=randomBytes(32);
+    const change=(epoch,op,session,old,key,backup)=>issuer.pool.query(
+      'select members.change_factor($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+      [initial.id,epoch,op,session,old,key,Buffer.from([1]),0,backup]);
+    await assert.rejects(change(initial.epoch,'enroll',digest(stranger),null,'first',recovery),/Recent session required/);
+    await owner.query("update members.session set issued_at=now()-interval '11 minutes' where digest=$1",[digest(cookie)]);
+    await assert.rejects(change(initial.epoch,'enroll',digest(cookie),null,'first',recovery),/Recent session required/);
+    const recent=await startMember('factor-race');
+    await change(initial.epoch,'enroll',digest(recent),null,'first',recovery);
+    const enrolled=await view();
+    assert.equal((await get(recent)).status,401);
+    const replacements=['second','third'].map(k=>change(enrolled.epoch,'recover',null,recovery,k,randomBytes(32)));
+    const results=await Promise.allSettled(replacements);
+    assert.equal(results.filter(x=>x.status==='fulfilled').length,1);
+    assert.match(results.find(x=>x.status==='rejected').reason.message,/Invalid account generation/);
+    await assert.rejects(issuer.pool.query('select * from members.factor_login($1,$2,$3,0,0,$4,null)',
+      [initial.id,enrolled.epoch,'first',randomBytes(32)]));
+    assert.equal((await issuer.pool.query('select members.check_recovery($1,$2,$3) ok',
+      [initial.id,(await view()).epoch,recovery])).rows[0].ok,false);
+    await state(stranger);
+    await owner.query('delete from members.account where id=$1',[initial.id]);
+  });
+
   await t.test('isolated Google pilot: form, consent, session, cancellation and failure without a new account', async pilot => {
     const fixture = googleFixture();
     const settings = {origin, dsn:issuer.dsn, privacyDsn:privacy.dsn, subject:'test-sub', clientId:fixture.clientId, secret:fixture.secret};
@@ -215,7 +244,7 @@ test('member sessions: two principals, private database permissions and real HTT
       assert.match(file.headers.get('cache-control'),/no-store/);
       assert.match(file.headers.get('content-disposition'),/attachment;.*littora-mes-donnees.json/);
       const data=await file.json();
-      assert.deepEqual(Object.keys(data).sort(),['erasureRequestedAt','issuer','memberId','sessions','subject']);
+      assert.deepEqual(Object.keys(data).sort(),['erasureRequestedAt','issuer','memberId','secondFactor','sessions','subject']);
       assert.equal(data.memberId,first);assert.equal(data.subject,'privacy-one');
       assert.equal(data.sessions.length,2);assert.deepEqual(Object.keys(data.sessions[0]).sort(),['expiresAt','issuedAt']);
       assert.equal(data.erasureRequestedAt,null);
@@ -245,8 +274,34 @@ test('member sessions: two principals, private database permissions and real HTT
       assert.equal(await finish(first,pending),false);
     });
     if (process.env.TEST_MEMBER_BROWSER === '1') {
-      await pilot.test('Chromium carries only the Littora session back from cross-site consent', () =>
-        require('../helpers/google-browser.cjs').checkGoogleBrowser({origin,login:local,session:url,fixture,memberCookie}));
+      await pilot.test('Chromium: private consent, optional passkey, recovery, revocation and notification', async () => {
+        await require('../helpers/google-browser.cjs').checkGoogleBrowser({origin,login:local,session:url,fixture,memberCookie,
+          onProtected:async()=>{
+            await assert.rejects(startMember('test-sub',undefined,'https://accounts.google.com'),/Second factor required/);
+            for(const c of [reader,issuer,privacy,notifier]){
+              const rights=await c.pool.query("select has_table_privilege(current_user,'members.factor','SELECT') k, has_function_privilege(current_user,'members.issue_session_internal(text,text,bytea,bytea)','EXECUTE') issue");
+              assert.deepEqual(rights.rows[0],{k:false,issue:false});
+            }
+          }});
+        const {deliverOne,relay}=require('../../scripts/member-security-notices.cjs');
+        const received=[];
+        const send=relay('https://notices.example/test','fixture',async(destination,request)=>{
+          assert.equal(destination.origin,'https://notices.example');
+          assert.equal(request.redirect,'error');
+          const event=JSON.parse(request.body);
+          assert.deepEqual(Object.keys(event).sort(),['at','change','id','memberId']);
+          assert.equal(request.headers['idempotency-key'],event.id);received.push(event);
+          return new Response(null,{status:received.length===1?503:204});
+        });
+        await assert.rejects(deliverOne(issuer.pool,send),/privileges/);
+        await assert.rejects(deliverOne(notifier.pool,send),/not acknowledged/);
+        for(const wanted of ['enroll','recover','disable']){
+          assert.equal(await deliverOne(notifier.pool,send),true);assert.equal(received.at(-1).change,wanted);
+        }
+        assert.equal(received[0].id,received[1].id);
+        assert.equal(new Set(received.map(e=>e.memberId)).size,1);
+        assert.equal(await deliverOne(notifier.pool,send),false);
+      });
     }
   });
 });

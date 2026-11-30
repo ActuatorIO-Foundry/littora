@@ -21,6 +21,7 @@ export class MemberPrivacy implements OnModuleDestroy {
     if (!this.pool) throw new Error('Unavailable');
     const {rows} = await this.pool.query(`select not rolsuper and not rolbypassrls and not rolcreaterole
       and not rolcreatedb and not rolreplication and pg_has_role(current_user,'littora_member_privacy','MEMBER')
+      and not coalesce(pg_has_role(current_user,to_regrole('littora_factor_notifier'),'MEMBER'),false)
       and not exists(select from unnest(array['littora_members_owner','littora_session_reader','littora_session_issuer']) role_name
         where pg_has_role(current_user,role_name,'MEMBER'))
       and not exists(select from unnest(array['members.account','members.session','members.erasure_request']) tbl

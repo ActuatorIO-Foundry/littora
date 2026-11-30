@@ -7,6 +7,8 @@ import { attemptCookie, attemptLifetime, browserHandle, LoginAttempts } from './
 import { loginSettings, LoginSettings, readSettings, SessionIssuer } from './login-settings';
 import { loginPage as page, sameOriginPost } from './login-page';
 import { MemberPrivacy, MemberPrivacyController, privacyPath } from './member-privacy';
+import {MemberFactors,stepCookie,stepTTL} from './member-factors';
+import {MemberFactorController,securityPath} from './member-factor-page';
 
 export const provider = Symbol('googleClient');
 
@@ -14,13 +16,13 @@ export const provider = Symbol('googleClient');
 class GoogleLoginController {
   constructor(@Inject(loginSettings) private readonly settings: LoginSettings,
     @Inject(provider) private readonly client: Configuration,
-    private readonly attempts: LoginAttempts, private readonly issuer: SessionIssuer) {}
+    private readonly attempts: LoginAttempts, private readonly issuer: SessionIssuer, private readonly factors:MemberFactors) {}
 
   @Get()
   form(@Res() res: Response) {
     // The browser needs its Origin for the same-origin form POST, never for a third party.
     const privacy = this.settings.privacyDsn ? '<p><a href="' + privacyPath + '">Mes données Littora</a></p>' : '';
-    res.set('Referrer-Policy','same-origin').send(page('<form method="post" action="/connexion/google"><button>Continuer avec Google</button></form>' + privacy));
+    res.set('Referrer-Policy','same-origin').send(page('<form method="post" action="/connexion/google"><button>Continuer avec Google</button></form><p><a href="'+securityPath+'">Double authentification</a></p>' + privacy));
   }
 
   @Post()
@@ -52,10 +54,16 @@ class GoogleLoginController {
     if (q.getAll('code').length !== 1 || !q.get('code')) return failed();
     try {
       const identity = await verifyGoogle(this.client, url, tx);
-      // Only the pre-authorised staging account, until member MFA is available.
+      // The real provider remains restricted to the staging account.
       if (identity.subject !== this.settings.subject) return failed();
+      const factor=await this.factors.afterGoogle(identity,req.headers.cookie);
+      if(factor.handle){
+        res.cookie(stepCookie,factor.handle,{...cookieScope,maxAge:stepTTL});
+        return res.redirect(303,securityPath);
+      }
       const session = await establishMemberSession(await this.issuer.ready(), identity, req.headers.cookie);
       res.cookie(session.name, session.value, session.options);
+      if(factor.notice)return res.redirect(303,securityPath);
     } catch { return failed(); }
     return res.redirect(303, '/');
   }
@@ -71,7 +79,7 @@ class GoogleLoginController {
   }
 }
 
-@Module({controllers:[GoogleLoginController,MemberPrivacyController], providers:[MemberPrivacy,
+@Module({controllers:[GoogleLoginController,MemberPrivacyController,MemberFactorController], providers:[MemberPrivacy,MemberFactors,
   {provide: loginSettings, useFactory: () => readSettings()},
   {provide: provider, useFactory: (s: LoginSettings) => googleClient(s.clientId, s.secret), inject:[loginSettings]},
   {provide: SessionIssuer, useFactory: (s: LoginSettings) => new SessionIssuer(s), inject:[loginSettings]},

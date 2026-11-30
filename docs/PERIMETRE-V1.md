@@ -36,8 +36,9 @@ reste strictement réservé aux signalements ; il ne donne aucun accès membre.
 
 Le [stockage privé des sessions et la déconnexion](architecture/SESSIONS-MEMBRES.md)
 peuvent être testés séparément. Le [pilote Google](architecture/RECETTE-GOOGLE.md)
-est réservé à un seul compte de recette. Le consentement réel chez Google et
-le second facteur restent à valider avant toute ouverture aux membres.
+est réservé à un seul compte de recette. La [passkey facultative et la récupération](architecture/DOUBLE-FACTEUR-MEMBRES.md)
+sont testées sur une base jetable. Le consentement réel, la vérification sur
+appareil et la réception indépendante d’un avis restent à valider avant ouverture.
 
 - **Connexion.** Préférer un service d'identité éprouvé compatible [OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect).
   NestJS termine le flux code avec PKCE, vérifie le retour et ouvre une session Littora révocable par cookie sécurisé, inaccessible au JavaScript.

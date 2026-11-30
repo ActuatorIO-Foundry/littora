@@ -15,7 +15,7 @@ suit le provisionnement et le consentement réel, séparément des tests simulé
    l’écran de consentement aux utilisateurs de test. Déclarer exactement
    `https://<hôte-de-recette>/connexion/google/retour` comme URI de retour.
 2. Préparer une instance de [stockage membres](SESSIONS-MEMBRES.md) dédiée aux
-   essais. Le login du service de connexion reçoit uniquement le rôle
+   essais, avec les scripts privés 0001 à 0003 dans l’ordre. Le login du service de connexion reçoit uniquement le rôle
    `littora_session_issuer`. Le lecteur des sessions de l’API garde son propre
    login. Hors machine locale, chiffrer la liaison avec vérification du serveur.
 3. Injecter **uniquement dans le service de connexion** les variables ci-dessous.
@@ -85,8 +85,10 @@ aussi Chrome entre deux origines HTTPS locales : formulaire, consentement
 simulé, portée des cookies et déconnexion. Pour le rejouer dans la suite
 d’intégration locale, installer les dépendances du dépôt et Chrome, puis
 définir `TEST_MEMBER_BROWSER=1` et `PLAYWRIGHT_CHANNEL=chrome`.
-L’ouverture V1 reste conditionnée
-au consentement réel, à la 2FA membre, à la récupération et à la mise en service du traitement des demandes d’effacement.
+Le [parcours passkey et récupération](DOUBLE-FACTEUR-MEMBRES.md) est couvert en
+recette isolée. Restent notamment à vérifier avant ouverture : consentement réel,
+parcours sur appareil réel, réception de l’avis de sécurité indépendant et
+mise en service du traitement des demandes d’effacement.
 Le pilote ne donne aucun accès de modération ou d’administration (#97).
 
 Références : [Google OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect),

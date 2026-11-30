@@ -32,10 +32,13 @@ export class SessionIssuer {
       and not pg_has_role(current_user,'littora_members_owner','MEMBER')
       and not pg_has_role(current_user,'littora_session_reader','MEMBER')
       and not coalesce(pg_has_role(current_user,to_regrole('littora_member_privacy'),'MEMBER'),false)
+      and not pg_has_role(current_user,'littora_factor_notifier','MEMBER')
       and not has_table_privilege(current_user,'members.account','SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
       and not has_table_privilege(current_user,'members.session','SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
       and not has_function_privilege(current_user,'members.read_session(bytea)','EXECUTE')
       and not has_function_privilege(current_user,'members.end_session(bytea)','EXECUTE')
+      and not has_function_privilege(current_user,'members.issue_session_internal(text,text,bytea,bytea)','EXECUTE')
+      and not has_table_privilege(current_user,'members.factor','SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
       and has_function_privilege(current_user,'members.start_session(text,text,bytea,bytea)','EXECUTE') as allowed
       from pg_roles where rolname = current_user`);
     if (!rows[0]?.allowed) throw new Error('Unexpected issuer privileges');

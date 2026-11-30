@@ -43,7 +43,8 @@ indisponibles ; aucune substitution par la base publique. Aucun identifiant
 
 - Seul le service de connexion peut appeler `establishMemberSession`. En recette,
   il exige une identité Google vérifiée et limite l’accès à un sujet de test.
-  L’ouverture au public exige aussi la vérification de tout second facteur enrôlé.
+  Pour les comptes protégés, le [pilote de double authentification](DOUBLE-FACTEUR-MEMBRES.md)
+  vérifie la passkey avant d’émettre une session.
   Aucun endpoint public n’accepte un sujet ou un identifiant pour émettre une session.
 - L’identité est le couple exact (émetteur, sujet). Pas d’e-mail, profil
   Google, rôle, position, jeton fournisseur ou historique des plages en base.
@@ -75,7 +76,7 @@ Pour une sauvegarde logique de la base privée, exclure les lignes de session
 avec `pg_dump --exclude-table-data=members.session` et chiffrer l'archive.
 Restaurer hors réseau applicatif, avec les rôles attendus déjà provisionnés.
 Si la base cible a été créée séparément, retirer le droit `CONNECT` de
-`PUBLIC` et le réserver aux deux groupes et au propriétaire ; restaurer les
+`PUBLIC` et le réserver aux groupes de service prévus par les scripts privés appliqués et au propriétaire ; restaurer les
 propriétaires et ACL des objets. **Vider la table des sessions avant de
 reconnecter l’API** : une ancienne sauvegarde pourrait autrement réactiver
 une session révoquée. Vérifier que le lecteur ne peut ni lire la table des
@@ -83,9 +84,9 @@ comptes ni émettre de sessions.
 
 Recette sur deux bases jetables : un compte conservé, zéro session restaurée,
 ancien secret refusé ; droits du lecteur inchangés après restauration.
-Répéter hors hôte sur la cible avant ouverture. La récupération MFA et la
-révocation des appareils associée restent à livrer ; ce lot n’active aucun
-accès privilégié (#97).
+Répéter hors hôte sur la cible avant ouverture. Après le script 0003,
+appliquer aussi les [contrôles de reprise des facteurs](DOUBLE-FACTEUR-MEMBRES.md#retour-arrière-et-restauration).
+Ce lot n’active aucun accès privilégié (#97).
 
 ## Droits du membre
 

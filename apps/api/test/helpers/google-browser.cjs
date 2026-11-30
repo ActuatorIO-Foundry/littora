@@ -5,10 +5,11 @@ const {mkdtempSync,readFileSync,rmSync} = require('node:fs');
 const {createServer} = require('node:https');
 const {tmpdir} = require('node:os');
 const {join} = require('node:path');
+const {checkMemberFactor}=require('./member-factor-browser.cjs');
 
 // Private HTTPS origins in the browser; forward only Littora requests to the two
 // loopback test servers. No Google endpoint, screenshot, HAR or trace is used.
-async function checkGoogleBrowser({origin, login, session, fixture, memberCookie}) {
+async function checkGoogleBrowser({origin, login, session, fixture, memberCookie,onProtected}) {
   const tmp = mkdtempSync(join(tmpdir(),'littora-login-tls-'));
   let proxy, browser;
   try {
@@ -30,7 +31,12 @@ async function checkGoogleBrowser({origin, login, session, fixture, memberCookie
       const headers = {};
       for (const k of ['cookie','origin','sec-fetch-site','accept']) if (req.headers[k]) headers[k]=req.headers[k];
       try {
-        const reply = await fetch(dst, {method:req.method,headers,redirect:'manual'});
+        let body;
+        if(req.method==='POST'&&['/connexion/google/securite/options','/connexion/google/securite/confirmer'].includes(url.pathname)){
+          const chunks=[];for await(const chunk of req)chunks.push(chunk);
+          body=Buffer.concat(chunks);headers['content-type']=req.headers['content-type']||'';
+        }
+        const reply = await fetch(dst, {method:req.method,headers,body,redirect:'manual'});
         for (const [k,v] of reply.headers) if (!['set-cookie','connection','transfer-encoding','content-length'].includes(k)) res.setHeader(k,v);
         res.setHeader('Set-Cookie',reply.headers.getSetCookie());
         res.statusCode=reply.status; res.end(await reply.text());
@@ -47,7 +53,7 @@ async function checkGoogleBrowser({origin, login, session, fixture, memberCookie
     const [start]=await Promise.all([page.waitForResponse(r=>r.url()===origin+'/connexion/google' && r.request().method()==='POST'),
       page.getByRole('button',{name:'Continuer avec Google'}).click()]);
     assert.equal(start.status(),303,'Same-origin form submission must be accepted');
-    assert.equal(new URL(page.url()).origin,'https://accounts.google.com');
+    await page.waitForURL('https://accounts.google.com/**');
     await page.getByRole('link',{name:'Autoriser le test'}).click();
     await page.waitForURL(origin+'/');
     const resp = await page.evaluate(async () => {
@@ -71,6 +77,7 @@ async function checkGoogleBrowser({origin, login, session, fixture, memberCookie
     await page.getByRole('link',{name:'Retour à Littora'}).click();
     assert.equal(await page.evaluate(async ()=>(await fetch('/api/member/session',{method:'DELETE'})).status),200);
     assert.equal(await page.evaluate(async ()=>(await fetch('/api/member/session')).status),401);
+    await checkMemberFactor({page,ctx,origin,session,memberCookie,onProtected});
   } finally {
     await browser?.close();
     if (proxy?.listening) {proxy.closeAllConnections();await new Promise(ok=>proxy.close(ok));}

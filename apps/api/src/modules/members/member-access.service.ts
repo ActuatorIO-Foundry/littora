@@ -34,6 +34,7 @@ export class MemberAccess implements OnModuleDestroy {
       and not pg_has_role(current_user,'littora_members_owner','MEMBER')
       and not pg_has_role(current_user,'littora_session_issuer','MEMBER')
       and not coalesce(pg_has_role(current_user,to_regrole('littora_member_privacy'),'MEMBER'),false)
+      and not coalesce(pg_has_role(current_user,to_regrole('littora_factor_notifier'),'MEMBER'),false)
       and not has_table_privilege(current_user,'members.session','SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
       and not has_table_privilege(current_user,'members.account','SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
       and not has_function_privilege(current_user,'members.start_session(text,text,bytea,bytea)','EXECUTE')

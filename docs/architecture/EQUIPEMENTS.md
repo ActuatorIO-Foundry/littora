@@ -117,7 +117,14 @@ la derniere preparation par region. Une relecture de la meme edition est
 idempotente et ne rafraichit pas artificiellement son age.
 
 Une coupure de connexion ou certaines erreurs HTTP temporaires donnent lieu
-a un seul nouvel essai apres trois secondes. Les transferts partiels et la
+a un seul nouvel essai apres trois secondes. Si une connexion coupe un PBF
+en cours de transfert, le collecteur redemande les octets manquants de la meme
+ressource Geofabrik (`Range` et `If-Range`). Il n'assemble les morceaux que si
+l'URL, l'ETag fort, la plage d'octets et la taille finale concordent. Sans
+validateur fiable, il retente en entier ; une reponse complete ne se combine
+jamais avec le fragment. Les fragments sont temporaires et ne survivent pas
+au cycle. Le delai entre cycles et le cache valide restent inchanges.
+Les transferts partiels et la
 lecture de l'index debitent aussi le quota du cycle. Pour HTTP 429 ou 503,
 le collecteur arrete les nouvelles requetes pour tout le cycle, y compris si
 le refus provient de l'index des editions. Si l'alias regional est

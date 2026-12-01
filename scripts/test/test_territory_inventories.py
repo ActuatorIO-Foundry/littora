@@ -6,9 +6,11 @@ import os
 import subprocess
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
+from threading import Thread
 from unittest.mock import Mock, patch
 import osmium
 from shapely.geometry import box
@@ -76,6 +78,64 @@ class Transfers(unittest.TestCase):
         self.assertEqual(self.calls[-1][-1], geo["ROOT"]+"bretagne/bretagne-261121.osm.pbf")
         self.assertEqual(self.download.remaining, 10000-len(index)-len(payload))
 
+    def interrupted(self, payload, etag='"edition-1"', url=None):
+        url = url or geo["ROOT"]+"bretagne/bretagne-261130.osm.pbf"
+        return (28, f"200\n{url}\n{etag}\n\n{len(payload)}", payload[:20])
+
+    def test_slow_pbf_resumes_only_the_missing_bytes_of_the_same_edition(self):
+        data = self.pbf(1)
+        url = geo["ROOT"]+"bretagne/bretagne-261130.osm.pbf"
+        self.download.remaining = len(data)
+        self.responses = [self.interrupted(data), (0, f'206\n{url}\n"edition-1"\nbytes 20-{len(data)-1}/{len(data)}\n{len(data)-20}', data[20:])]
+        self.assertEqual(self.get(self.name).read_bytes(),data)
+        retry = self.calls[-1]
+        self.assertEqual(retry[-1],url)
+        self.assertEqual(retry[retry.index("--range")+1],"20-")
+        self.assertIn('If-Range: "edition-1"',retry)
+        self.assertNotIn("--time-cond",retry)
+        self.assertEqual(self.download.remaining,0)
+
+    def test_mismatched_resume_never_replaces_cache_or_publishes_a_prefix(self):
+        data=self.pbf(1)
+        url=geo["ROOT"]+"bretagne/bretagne-261130.osm.pbf"
+        for effective,etag,start,end,total,body in [
+                (url,'"other"',20,len(data)-1,len(data),data[20:]),
+                (url,'W/"edition-1"',20,len(data)-1,len(data),data[20:]),
+                (url,'"edition-1"',19,len(data)-1,len(data),data[20:]),
+                (url,'"edition-1"',20,len(data)-1,len(data),data[20:-1]),
+                (url,'"edition-1"',20,len(data)-1,len(data)+1,data[20:]),
+                (url+'x','"edition-1"',20,len(data)-1,len(data),data[20:])]:
+            with self.subTest(etag=etag,start=start,end=end,total=total):
+                target=self.cache/self.name
+                target.write_bytes(b"previous")
+                self.responses=[self.interrupted(data),(0,f'206\n{effective}\n{etag}\nbytes {start}-{end}/{total}\n{len(body)}',body)]
+                with self.assertRaises(geo["DownloadError"]):
+                    self.get(self.name)
+                self.assertEqual(target.read_bytes(),b"previous")
+
+    def test_untrusted_or_weak_validator_retries_in_full_and_200_discards_prefix(self):
+        first,new=self.pbf(2),self.pbf(1)
+        for etag,url,resume in [('W/"weak"',None,False),('"ok"','https://other.example/file',False),('"edition-1"',None,True)]:
+            with self.subTest(etag=etag):
+                self.responses=[self.interrupted(first,etag,url),(0,"200",new)]
+                self.assertEqual(self.get(self.name).read_bytes(),new)
+                self.assertEqual("--range" in self.calls[-1],resume)
+
+    def test_refused_resume_and_insufficient_budget_leave_cache_intact(self):
+        data=self.pbf(1)
+        target=self.cache/self.name
+        target.write_bytes(b"previous")
+        for budget,second,reason in [(len(data)-1,[], "transfer-quota"),
+                                     (10000,[(22,"429",b"")],"provider-backoff"),
+                                     (10000,[(0,"304",b"")],"invalid-resume")]:
+            with self.subTest(reason=reason):
+                self.download.remaining=budget
+                self.responses=[self.interrupted(data),*second]
+                with self.assertRaisesRegex(geo["DownloadError"],reason):
+                    self.get(self.name)
+                self.assertFalse(self.responses)
+                self.assertEqual(target.read_bytes(),b"previous")
+
     def test_index_refusal_is_provider_backoff_not_a_missing_edition(self):
         self.responses = [(22,"404",b""),(22,"503",b"")]
         with self.assertRaisesRegex(geo["DownloadError"],"provider-backoff"):
@@ -95,6 +155,51 @@ class Transfers(unittest.TestCase):
                 self.get(self.name)
         self.assertEqual(target.read_bytes(), original)
         self.assertEqual(target.stat().st_mtime_ns, timestamp)
+
+
+class CurlIntegration(unittest.TestCase):
+    def test_real_curl_follows_alias_and_recovers_truncated_content(self):
+        body=b"an isolated regional extract"
+        dated="/bretagne/bretagne-261130.osm.pbf"
+        requests=[]
+        class Fixture(BaseHTTPRequestHandler):
+            def log_message(self,*args): pass
+            def do_GET(self):
+                requests.append((self.path,self.headers.get("Range"),self.headers.get("If-Range")))
+                if self.path!=dated:
+                    self.send_response(307)
+                    self.send_header("Location",dated)
+                    self.end_headers()
+                    return
+                partial=self.headers.get("Range") is not None
+                self.send_response(206 if partial else 200)
+                self.send_header("ETag",'"fixture-1"')
+                self.send_header("Content-Length",str(len(body)-8 if partial else len(body)))
+                if partial:
+                    self.send_header("Content-Range",f"bytes 8-{len(body)-1}/{len(body)}")
+                self.end_headers()
+                self.wfile.write(body[8:] if partial else body[:8])
+        with ThreadingHTTPServer(("127.0.0.1",0),Fixture) as server, TemporaryDirectory() as tmp:
+            root=f"http://127.0.0.1:{server.server_port}/"
+            serve=Thread(target=server.serve_forever,daemon=True)
+            serve.start()
+            real_run=subprocess.run
+            def local_curl(args, **opts):
+                self.assertTrue(args[-1].startswith(root))
+                # The isolated fixture speaks plain HTTP. Production requires HTTPS on both hops.
+                self.assertEqual([args[args.index(k)+1] for k in ("--proto","--proto-redir")],["=https"]*2)
+                return real_run(["=http" if arg=="=https" else arg for arg in args],**opts)
+            dl=geo["Downloads"](Path(tmp),len(body),"1M")
+            try:
+                with patch.dict(dl.request.__globals__,ROOT=root), patch("subprocess.run",side_effect=local_curl), patch("time.sleep"):
+                    dest=Path(tmp)/"assembled"
+                    response=dl.request(root+"bretagne/bretagne-latest.osm.pbf",dest,100,None,5)
+                self.assertEqual((response.status,response.returncode,dest.read_bytes()),("200",0,body))
+                self.assertEqual(dl.remaining,0)
+                self.assertEqual(requests,[("/bretagne/bretagne-latest.osm.pbf",None,None),(dated,None,None),(dated,"bytes=8-",'"fixture-1"')])
+            finally:
+                server.shutdown()
+                serve.join()
 
 
 class Planning(unittest.TestCase):

@@ -6,6 +6,7 @@ import math
 import os
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urljoin
 
 from shapely.geometry import Point, Polygon, box
@@ -47,11 +49,19 @@ class DownloadError(ValueError):
 TRANSIENT = {"dns", "connect", "timeout", "interrupted", "temporary-http"}
 STOP_PROVIDER = {"provider-backoff", "transfer-quota"}
 
+class Transfer(NamedTuple):
+    returncode: int
+    status: str
+    url: str
+    etag: str
+    content_range: str
+    length: str
+
 
 def transfer_reason(result):
-    if result.stdout in {"429", "503"}:
+    if result.status in {"429", "503"}:
         return "provider-backoff"
-    if result.returncode == 22 and result.stdout in {"408", "500", "502", "504"}:
+    if result.returncode == 22 and result.status in {"408", "500", "502", "504"}:
         return "temporary-http"
     return {6:"dns", 7:"connect", 28:"timeout", 18:"interrupted", 52:"interrupted",
             55:"interrupted", 56:"interrupted"}.get(result.returncode, "transfer-failed")
@@ -79,24 +89,70 @@ class Downloads:
         self.cache, self.remaining, self.rate = cache, budget, rate
         self.aging = []
 
+    def transfer(self, url, dest, limit, timeout, options):
+        if self.remaining <= 0:
+            raise DownloadError("transfer-quota")
+        dest.write_bytes(b"")
+        fields = "%{http_code}\n%{url_effective}\n%header{etag}\n%header{content-range}\n%header{content-length}"
+        cmd = ["curl", "--silent", "--show-error", "--fail", "--proto", "=https", "--location",
+               "--proto-redir", "=https", "--max-redirs", "2", "--remote-time",
+               "--connect-timeout", "20", "--max-time", str(timeout), "--limit-rate", self.rate,
+               "--max-filesize", str(min(limit, self.remaining)), "--output", str(dest),
+               "--write-out", fields, "--user-agent", "Littora/0.1 (+https://github.com/ActuatorIO-Foundry/littora)"]
+        result = subprocess.run([*cmd, *options, url], capture_output=True, text=True)
+        self.remaining -= dest.stat().st_size
+        meta = result.stdout.split("\n")
+        if len(meta) != 5:
+            # Missing/unsupported headers never enable a range request.
+            meta = [meta[0], "", "", "", ""]
+        return Transfer(result.returncode, *meta)
+
+    @staticmethod
+    def resumable(url, first, offset, limit):
+        if not url.endswith(".osm.pbf") or first.status != "200" or first.returncode not in {18,28,52,55,56}:
+            return False
+        name = url.removeprefix(ROOT)
+        region = name.split("/")[0]
+        if region not in REGIONS or not re.fullmatch(re.escape(ROOT+region+"/"+region+"-")+r"(latest|\d{6})\.osm\.pbf", first.url):
+            return False
+        return (re.fullmatch(r'"[a-zA-Z0-9._:-]{1,128}"', first.etag) is not None
+                and re.fullmatch(r"[0-9]{1,12}", first.length) is not None
+                and 0 < offset < int(first.length) <= limit)
+
     def request(self, url, dest, limit, cached=None, timeout=900):
-        for attempt in range(2):
-            if self.remaining <= 0:
-                raise DownloadError("transfer-quota")
-            dest.write_bytes(b"")
-            cmd = ["curl", "--silent", "--show-error", "--fail", "--proto", "=https", "--location",
-                   "--proto-redir", "=https", "--max-redirs", "2", "--remote-time",
-                   "--connect-timeout", "20", "--max-time", str(timeout), "--limit-rate", self.rate,
-                   "--max-filesize", str(min(limit, self.remaining)), "--output", str(dest),
-                   "--write-out", "%{http_code}", "--user-agent", "Littora/0.1 (+https://github.com/ActuatorIO-Foundry/littora)"]
-            if cached and cached.is_file():
-                cmd.extend(["--time-cond", str(cached)])
-            result = subprocess.run([*cmd, url], capture_output=True, text=True)
-            self.remaining -= dest.stat().st_size
-            transient = transfer_reason(result) in TRANSIENT
-            if not transient or attempt or self.remaining <= 0:
-                return result
-            time.sleep(3)
+        options = ["--time-cond", str(cached)] if cached and cached.is_file() else []
+        first = self.transfer(url, dest, limit, timeout, options)
+        if transfer_reason(first) not in TRANSIENT or self.remaining <= 0:
+            return first
+        offset = dest.stat().st_size
+        time.sleep(3)
+        if not self.resumable(url, first, offset, limit):
+            return self.transfer(url, dest, limit, timeout, options)
+
+        total = int(first.length)
+        if total - offset > self.remaining:
+            raise DownloadError("transfer-quota")
+        with tempfile.NamedTemporaryFile(dir=self.cache) as tmp:
+            tail = Path(tmp.name)
+            retry = self.transfer(first.url, tail, limit, timeout,
+                                  ["--range", f"{offset}-", "--header", "If-Range: "+first.etag])
+            if retry.returncode:
+                return retry
+            # A changed validator or ignored Range returns a full 200; never append that body.
+            if retry.status == "206":
+                if (retry.url != first.url or retry.etag != first.etag
+                        or retry.content_range != f"bytes {offset}-{total-1}/{total}"
+                        or tail.stat().st_size != total-offset):
+                    raise DownloadError("invalid-resume")
+                mode = "ab"
+            elif retry.status == "200":
+                mode = "wb"
+            else:
+                raise DownloadError("invalid-resume")
+            with tail.open("rb") as src, dest.open(mode) as out:
+                shutil.copyfileobj(src, out, MIB)
+            shutil.copystat(tail, dest)
+            return retry._replace(status="200")
 
     def get(self, name, path, limit):
         target = self.cache / name
@@ -104,22 +160,22 @@ class Downloads:
         with tempfile.NamedTemporaryFile(dir=self.cache, suffix=".osm.pbf" if pbf else ".poly") as tmp:
             dest = Path(tmp.name)
             result = self.request(ROOT + path, dest, limit, cached=target)
-            if pbf and (result.returncode == 47 or result.returncode == 22 and result.stdout in {"404", "410"}):
+            if pbf and (result.returncode == 47 or result.returncode == 22 and result.status in {"404", "410"}):
                 # Only the publisher's dated file for this exact region is eligible.
                 index = self.request(urljoin(ROOT+path,"./"), dest, MIB, timeout=20)
                 if index.returncode and transfer_reason(index) in STOP_PROVIDER | TRANSIENT:
                     raise DownloadError(transfer_reason(index))
                 links = DatedLinks(path)
-                if index.returncode == 0 and index.stdout == "200":
+                if index.returncode == 0 and index.status == "200":
                     links.feed(dest.read_text())
                 if not links.links:
                     raise DownloadError("edition-index")
                 result = self.request(max(links.links), dest, limit, cached=target)
             if result.returncode:
                 raise DownloadError(transfer_reason(result))
-            if result.stdout == "304" and target.is_file():
+            if result.status == "304" and target.is_file():
                 return target
-            if result.stdout != "200" or not dest.stat().st_size:
+            if result.status != "200" or not dest.stat().st_size:
                 raise DownloadError("invalid-response")
             if pbf:
                 _, incoming = replication(osm["open_extract"](dest))
